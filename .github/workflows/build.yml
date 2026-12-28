@@ -1,0 +1,169 @@
+name: OneBox Neo APK (public builder)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: neo-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: 6666600000/OneBoxNeo
+          ref: main
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+      - name: Compute version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name 2>/dev/null || echo "neo-28")
+          n=${latest##*-}
+          case "$n" in (*[!0-9]*|'') n=28;; esac
+          next=$((n + 1))
+          if [ "$next" -lt 29 ]; then next=29; fi
+          echo "build=$next" >> "$GITHUB_OUTPUT"
+          echo "Version: 1.0.$next (previous tag: $latest)"
+          git -C src log -1 --oneline
+      - name: Decode binary files
+        working-directory: src
+        run: |
+          for f in $(find . -name '*.b64.part1' -not -path './.key/*' -not -path './.icon/*'); do
+            cat "${f%.part1}".part* | base64 -d > "${f%.b64.part1}"
+          done
+          for f in $(find . -name '*.b64' -not -path './.key/*' -not -path './.icon/*'); do
+            base64 -d "$f" > "${f%.b64}"
+          done
+          ls -l gradle/wrapper/gradle-wrapper.jar app/libs/
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Cache Android SDK packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.2
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+            /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: android-sdk-37.2-bt37.0.0-ndk27.2.12479018
+      - name: Install Android SDK packages
+        run: |
+          missing=""
+          [ -d "$ANDROID_HOME/platforms/android-37.2" ] || missing="$missing platforms;android-37.2"
+          [ -d "$ANDROID_HOME/build-tools/37.0.0" ] || missing="$missing build-tools;37.0.0"
+          [ -d "$ANDROID_HOME/ndk/27.2.12479018" ] || missing="$missing ndk;27.2.12479018"
+          if [ -n "$missing" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" $missing
+          else
+            echo "Android SDK packages already present (cache hit), skipping sdkmanager."
+          fi
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Cache logvar generated sources
+        uses: actions/cache@v4
+        with:
+          path: src/app/build/generated/logvar
+          key: logvar-81c7bb17
+      - name: Build APK
+        working-directory: src
+        run: chmod +x gradlew && ./gradlew :app:assembleDebug --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          build=${{ steps.ver.outputs.build }}
+          cp src/app/build/outputs/apk/debug/*.apk "OneBoxNeo-1.0.$build.apk"
+          repo=${{ github.repository }}
+          target=""
+          for attempt in 1 2 3; do
+            parent=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+            tree=$(gh api "repos/$repo/git/commits/$parent" --jq .tree.sha)
+            target=$(gh api -X POST "repos/$repo/git/commits" -f message="OneBox Neo 1.0.$build" -f tree="$tree" -f "parents[]=$parent" --jq .sha)
+            if gh api -X PATCH "repos/$repo/git/refs/heads/main" -f sha="$target" > /dev/null; then break; fi
+            target=""
+          done
+          if [ -z "$target" ]; then echo "::error::failed to advance $repo main"; exit 1; fi
+          gh release create "neo-$build" "OneBoxNeo-1.0.$build.apk" --repo "$repo" --target "$target" --title "OneBox Neo 1.0.$build" --notes-file src/UPDATE_NOTES.md --latest
+
+  unit-tests:
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: 6666600000/OneBoxNeo
+          ref: main
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+      - name: Decode binary files
+        working-directory: src
+        run: |
+          for f in $(find . -name '*.b64.part1' -not -path './.key/*' -not -path './.icon/*'); do
+            cat "${f%.part1}".part* | base64 -d > "${f%.b64.part1}"
+          done
+          for f in $(find . -name '*.b64' -not -path './.key/*' -not -path './.icon/*'); do
+            base64 -d "$f" > "${f%.b64}"
+          done
+          ls -l gradle/wrapper/gradle-wrapper.jar app/libs/
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Cache Android SDK packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.2
+            /usr/local/lib/android/sdk/build-tools/37.0.0
+            /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: android-sdk-37.2-bt37.0.0-ndk27.2.12479018
+      - name: Install Android SDK packages
+        run: |
+          missing=""
+          [ -d "$ANDROID_HOME/platforms/android-37.2" ] || missing="$missing platforms;android-37.2"
+          [ -d "$ANDROID_HOME/build-tools/37.0.0" ] || missing="$missing build-tools;37.0.0"
+          [ -d "$ANDROID_HOME/ndk/27.2.12479018" ] || missing="$missing ndk;27.2.12479018"
+          if [ -n "$missing" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" $missing
+          else
+            echo "Android SDK packages already present (cache hit), skipping sdkmanager."
+          fi
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Unit tests
+        working-directory: src
+        run: >-
+          chmod +x gradlew &&
+          ./gradlew :shared:core:testDebugUnitTest :shared:source:testDebugUnitTest :shared:ui:testDebugUnitTest :app:testDebugUnitTest --continue --max-workers=4 2>&1 | tee unit-tests.log; exit ${PIPESTATUS[0]}
+      - name: Upload unit test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-reports
+          path: |
+            src/**/build/reports/tests/testDebugUnitTest
+            src/**/build/test-results/testDebugUnitTest
+          retention-days: 3
