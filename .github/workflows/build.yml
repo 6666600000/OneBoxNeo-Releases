@@ -17,6 +17,11 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - name: Preflight secrets
+        env:
+          SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+        run: |
+          if [ -z "$SOURCE_TOKEN" ]; then echo "::error::SOURCE_TOKEN secret missing"; exit 1; fi
       - name: Checkout private source
         uses: actions/checkout@v4
         with:
@@ -37,6 +42,13 @@ jobs:
           echo "build=$next" >> "$GITHUB_OUTPUT"
           echo "Version: 1.0.$next (previous tag: $latest)"
           git -C src log -1 --oneline
+      - name: Verify update notes
+        run: |
+          build=${{ steps.ver.outputs.build }}
+          if ! grep -q "1.0.$build" src/UPDATE_NOTES.md; then
+            echo "::error::UPDATE_NOTES.md does not mention 1.0.$build; update release notes before building"
+            exit 1
+          fi
       - name: Decode binary files
         working-directory: src
         run: |
@@ -91,7 +103,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           build=${{ steps.ver.outputs.build }}
-          cp src/app/build/outputs/apk/debug/*.apk "OneBoxNeo-1.0.$build.apk"
+          apk=$(ls src/app/build/outputs/apk/debug/*.apk)
+          if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
+          cp "$apk" "OneBoxNeo-1.0.$build.apk"
           repo=${{ github.repository }}
           target=""
           for attempt in 1 2 3; do
