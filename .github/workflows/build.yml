@@ -2,6 +2,11 @@ name: OneBox Neo APK (public builder)
 
 on:
   workflow_dispatch:
+    inputs:
+      src_ref:
+        description: "Private source ref to build (commit SHA preferred; main = latest)"
+        required: false
+        default: "main"
   push:
     paths:
       - '.build-trigger'
@@ -16,17 +21,55 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Preflight secrets
         env:
           SOURCE_TOKEN: ${{ secrets.SOURCE_TOKEN }}
         run: |
           if [ -z "$SOURCE_TOKEN" ]; then echo "::error::SOURCE_TOKEN secret missing"; exit 1; fi
+      # 钉版解析（M2）：push 触发时读本次提交的 .build-trigger，
+      # 其中 sha=<40位提交> 指定私有仓源码提交，两 job 同读同钉，
+      # 构建与单测测同一提交；无 sha= 行回退 main（旧触发方式）。
+      # 手动触发用 src_ref 输入。非法 sha= 值直接失败，不猜。
+      - name: Resolve source ref
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.src_ref }}
+        run: |
+          ref="main"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ref="${INPUT_REF:-main}"
+          else
+            trigger=$(gh api "repos/${{ github.repository }}/contents/.build-trigger?ref=${{ github.sha }}" --jq .content | tr -d '\n' | base64 -d || true)
+            pinned=$(printf '%s\n' "$trigger" | sed -n 's/^sha=//p' | head -n 1 | tr -d ' \r')
+            if [ -n "$pinned" ]; then
+              case "$pinned" in
+                (*[!0-9a-f]*)
+                  echo "::error::.build-trigger sha= must be a full lowercase commit SHA, got: $pinned"
+                  exit 1;;
+              esac
+              if [ "${#pinned}" != "40" ]; then
+                echo "::error::.build-trigger sha= must be 40 chars, got: $pinned"
+                exit 1
+              fi
+              ref="$pinned"
+            fi
+          fi
+          case "$ref" in
+            (*[!A-Za-z0-9._/-]*|*..*)
+              echo "::error::invalid source ref: $ref"
+              exit 1;;
+          esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Source ref: $ref"
       - name: Checkout private source
         uses: actions/checkout@v4
         with:
           repository: 6666600000/OneBoxNeo
-          ref: main
+          ref: ${{ steps.src.outputs.ref }}
           token: ${{ secrets.SOURCE_TOKEN }}
           path: src
       - name: Compute version
@@ -45,7 +88,7 @@ jobs:
       - name: Verify update notes
         run: |
           build=${{ steps.ver.outputs.build }}
-          if ! grep -q "1.0.$build" src/UPDATE_NOTES.md; then
+          if ! grep -Eq "^## 本版 1\.0\.$build(（|\(| |$)" src/UPDATE_NOTES.md; then
             echo "::error::UPDATE_NOTES.md does not mention 1.0.$build; update release notes before building"
             exit 1
           fi
@@ -94,10 +137,24 @@ jobs:
         uses: actions/cache@v4
         with:
           path: src/app/build/generated/logvar
-          key: logvar-81c7bb17
+          key: logvar-${{ hashFiles('src/app/build.gradle.kts') }}
       - name: Build APK
         working-directory: src
         run: chmod +x gradlew && ./gradlew :app:assembleDebug --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+      - name: Verify APK identity
+        run: |
+          build=${{ steps.ver.outputs.build }}
+          apk=$(ls src/app/build/outputs/apk/debug/*.apk)
+          if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
+          aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+          badging=$("$aapt2" dump badging "$apk" | head -n 1)
+          echo "$badging"
+          echo "$badging" | grep -q "package: name='com.onebox.neo'" || { echo "::error::unexpected package name"; exit 1; }
+          echo "$badging" | grep -q "versionCode='$((1000 + build))'" || { echo "::error::unexpected versionCode, want $((1000 + build))"; exit 1; }
+          echo "$badging" | grep -q "versionName='1.0.$build'" || { echo "::error::unexpected versionName, want 1.0.$build"; exit 1; }
+          "$apksigner" verify --print-certs "$apk" | grep -q "certificate SHA-256 digest:" || { echo "::error::apk signer digest missing"; exit 1; }
+          echo "Source commit: $(git -C src rev-parse HEAD)"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -121,12 +178,50 @@ jobs:
   unit-tests:
     continue-on-error: true
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
+      # 钉版解析（M2）：push 触发时读本次提交的 .build-trigger，
+      # 其中 sha=<40位提交> 指定私有仓源码提交，两 job 同读同钉，
+      # 构建与单测测同一提交；无 sha= 行回退 main（旧触发方式）。
+      # 手动触发用 src_ref 输入。非法 sha= 值直接失败，不猜。
+      - name: Resolve source ref
+        id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.src_ref }}
+        run: |
+          ref="main"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            ref="${INPUT_REF:-main}"
+          else
+            trigger=$(gh api "repos/${{ github.repository }}/contents/.build-trigger?ref=${{ github.sha }}" --jq .content | tr -d '\n' | base64 -d || true)
+            pinned=$(printf '%s\n' "$trigger" | sed -n 's/^sha=//p' | head -n 1 | tr -d ' \r')
+            if [ -n "$pinned" ]; then
+              case "$pinned" in
+                (*[!0-9a-f]*)
+                  echo "::error::.build-trigger sha= must be a full lowercase commit SHA, got: $pinned"
+                  exit 1;;
+              esac
+              if [ "${#pinned}" != "40" ]; then
+                echo "::error::.build-trigger sha= must be 40 chars, got: $pinned"
+                exit 1
+              fi
+              ref="$pinned"
+            fi
+          fi
+          case "$ref" in
+            (*[!A-Za-z0-9._/-]*|*..*)
+              echo "::error::invalid source ref: $ref"
+              exit 1;;
+          esac
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Source ref: $ref"
       - name: Checkout private source
         uses: actions/checkout@v4
         with:
           repository: 6666600000/OneBoxNeo
-          ref: main
+          ref: ${{ steps.src.outputs.ref }}
           token: ${{ secrets.SOURCE_TOKEN }}
           path: src
       - name: Decode binary files
