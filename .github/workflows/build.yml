@@ -142,6 +142,7 @@ jobs:
         working-directory: src
         run: |
           chmod +x gradlew
+          set +e
           ./gradlew :app:assembleDebug --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} > build.log 2>&1
           code=$?
           tail -n 80 build.log
