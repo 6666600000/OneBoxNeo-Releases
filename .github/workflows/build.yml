@@ -92,6 +92,22 @@ jobs:
             echo "::error::UPDATE_NOTES.md does not mention 1.0.$build; update release notes before building"
             exit 1
           fi
+          # 发布说明只含当前版：从 UPDATE_NOTES.md 只抽
+          # 「## 本版 1.0.$build」一节（到下一 ## 节为止），
+          # 文件里即使残留旧版节也不会叠进 Release。
+          awk -v h="## 本版 1.0.$build" '
+            index($0, h) == 1 { flag = 1 }
+            flag && /^## / && index($0, h) != 1 { flag = 0 }
+            flag' src/UPDATE_NOTES.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::extracted release notes for 1.0.$build are empty"
+            exit 1
+          fi
+          if grep -Eq '^## (上版|本版 1\.0\.)' release-notes.md && [ "$(grep -c '^## ' release-notes.md)" != "1" ]; then
+            echo "::error::release notes must contain exactly one version section"
+            exit 1
+          fi
+          cat release-notes.md
       - name: Decode binary files
         working-directory: src
         run: |
@@ -182,7 +198,7 @@ jobs:
             target=""
           done
           if [ -z "$target" ]; then echo "::error::failed to advance $repo main"; exit 1; fi
-          gh release create "neo-$build" "OneBoxNeo-1.0.$build.apk" --repo "$repo" --target "$target" --title "OneBox Neo 1.0.$build" --notes-file src/UPDATE_NOTES.md --latest
+          gh release create "neo-$build" "OneBoxNeo-1.0.$build.apk" --repo "$repo" --target "$target" --title "OneBox Neo 1.0.$build" --notes-file release-notes.md --latest
 
   unit-tests:
     # test-blocking 评估（2026-12-30）：存量单测在 CI 失败
