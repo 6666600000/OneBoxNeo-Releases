@@ -159,7 +159,7 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew :app:assembleDebug --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} > build.log 2>&1
+          ./gradlew :app:assembleRelease --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} > build.log 2>&1
           code=$?
           tail -n 80 build.log
           if [ $code -ne 0 ]; then tail -n 40 build.log | while IFS= read -r line; do echo "::error::LOG $line"; done; fi
@@ -167,7 +167,7 @@ jobs:
       - name: Verify APK identity
         run: |
           build=${{ steps.ver.outputs.build }}
-          apk=$(ls src/app/build/outputs/apk/debug/*.apk)
+          apk=$(ls src/app/build/outputs/apk/release/*.apk)
           if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
           aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
@@ -176,8 +176,8 @@ jobs:
           echo "$badging" | grep -q "package: name='com.onebox.neo'" || { echo "::error::unexpected package name"; exit 1; }
           echo "$badging" | grep -q "versionCode='$((1000 + build))'" || { echo "::error::unexpected versionCode, want $((1000 + build))"; exit 1; }
           echo "$badging" | grep -q "versionName='1.0.$build'" || { echo "::error::unexpected versionName, want 1.0.$build"; exit 1; }
-          # debug 门禁：debug 包必须 debuggable（防形态串版）。
-          "$aapt2" dump badging "$apk" | grep -q "application-debuggable" || { echo "::error::debug apk is not debuggable"; exit 1; }
+          # release 门禁：正式包必须非 debuggable（防形态串版）。
+          if "$aapt2" dump badging "$apk" | grep -q "application-debuggable"; then echo "::error::release apk is debuggable"; exit 1; fi
           "$apksigner" verify --print-certs "$apk" | grep -q "certificate SHA-256 digest:" || { echo "::error::apk signer digest missing"; exit 1; }
           echo "Source commit: $(git -C src rev-parse HEAD)"
       - name: Publish release
@@ -185,7 +185,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           build=${{ steps.ver.outputs.build }}
-          apk=$(ls src/app/build/outputs/apk/debug/*.apk)
+          apk=$(ls src/app/build/outputs/apk/release/*.apk)
           if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
           cp "$apk" "OneBoxNeo-1.0.$build.apk"
           repo=${{ github.repository }}
