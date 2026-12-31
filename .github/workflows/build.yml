@@ -7,6 +7,12 @@ on:
         description: "Private source ref to build (commit SHA preferred; main = latest)"
         required: false
         default: "main"
+      form:
+        description: "Build form: debug or release"
+        required: true
+        type: choice
+        options: [debug, release]
+        default: debug
   push:
     paths:
       - '.build-trigger'
@@ -38,13 +44,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_REF: ${{ inputs.src_ref }}
+          INPUT_FORM: ${{ inputs.form }}
         run: |
           ref="main"
+          form=""
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             ref="${INPUT_REF:-main}"
+            form="${INPUT_FORM:-}"
           else
             trigger=$(gh api "repos/${{ github.repository }}/contents/.build-trigger?ref=${{ github.sha }}" --jq .content | tr -d '\n' | base64 -d || true)
             pinned=$(printf '%s\n' "$trigger" | sed -n 's/^sha=//p' | head -n 1 | tr -d ' \r')
+            form=$(printf '%s\n' "$trigger" | sed -n 's/^form=//p' | head -n 1 | tr -d ' \r')
             if [ -n "$pinned" ]; then
               case "$pinned" in
                 (*[!0-9a-f]*)
@@ -63,8 +73,13 @@ jobs:
               echo "::error::invalid source ref: $ref"
               exit 1;;
           esac
+          case "$form" in
+            debug|release) ;;
+            *) echo "::error::build form must be debug or release (trigger form= or dispatch input), got: $form"; exit 1;;
+          esac
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-          echo "Source ref: $ref"
+          echo "form=$form" >> "$GITHUB_OUTPUT"
+          echo "Source ref: $ref form: $form"
       - name: Checkout private source
         uses: actions/checkout@v4
         with:
@@ -159,7 +174,7 @@ jobs:
         run: |
           chmod +x gradlew
           set +e
-          ./gradlew :app:assembleRelease --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} > build.log 2>&1
+          form=${{ steps.src.outputs.form }}; task=assembleDebug; [ "$form" = release ] && task=assembleRelease; ./gradlew :app:$task --max-workers=4 -PneoBuild=${{ steps.ver.outputs.build }} -PneoVersion=1.0.${{ steps.ver.outputs.build }} > build.log 2>&1
           code=$?
           tail -n 80 build.log
           if [ $code -ne 0 ]; then tail -n 40 build.log | while IFS= read -r line; do echo "::error::LOG $line"; done; fi
@@ -167,7 +182,7 @@ jobs:
       - name: Verify APK identity
         run: |
           build=${{ steps.ver.outputs.build }}
-          apk=$(ls src/app/build/outputs/apk/release/*.apk)
+          apk=$(ls src/app/build/outputs/apk/${{ steps.src.outputs.form }}/*.apk)
           if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
           aapt2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
@@ -176,16 +191,24 @@ jobs:
           echo "$badging" | grep -q "package: name='com.onebox.neo'" || { echo "::error::unexpected package name"; exit 1; }
           echo "$badging" | grep -q "versionCode='$((1000 + build))'" || { echo "::error::unexpected versionCode, want $((1000 + build))"; exit 1; }
           echo "$badging" | grep -q "versionName='1.0.$build'" || { echo "::error::unexpected versionName, want 1.0.$build"; exit 1; }
-          # release 门禁：正式包必须非 debuggable（防形态串版）。
-          if "$aapt2" dump badging "$apk" | grep -q "application-debuggable"; then echo "::error::release apk is debuggable"; exit 1; fi
-          "$apksigner" verify --print-certs "$apk" | grep -q "certificate SHA-256 digest:" || { echo "::error::apk signer digest missing"; exit 1; }
+          # 形态门禁双向：release 非 debuggable、debug 必须 debuggable。
+          form=${{ steps.src.outputs.form }}
+          if [ "$form" = release ]; then
+            if "$aapt2" dump badging "$apk" | grep -q "application-debuggable"; then echo "::error::release apk is debuggable"; exit 1; fi
+          else
+            "$aapt2" dump badging "$apk" | grep -q "application-debuggable" || { echo "::error::debug apk is not debuggable"; exit 1; }
+          fi
+          # 签名指纹比对（覆盖安装链）：全指纹须等于固定证书。
+          want=aa9e22d5452e067156c766403bcdab4973d442c5f800790dbace866267759045
+          got=$("$apksigner" verify --print-certs "$apk" | sed -n 's/.*certificate SHA-256 digest: //p' | head -n 1 | tr -d ' \r' | tr 'A-F' 'a-f')
+          if [ "$got" != "$want" ]; then echo "::error::signer fingerprint mismatch: got $got"; exit 1; fi
           echo "Source commit: $(git -C src rev-parse HEAD)"
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           build=${{ steps.ver.outputs.build }}
-          apk=$(ls src/app/build/outputs/apk/release/*.apk)
+          apk=$(ls src/app/build/outputs/apk/${{ steps.src.outputs.form }}/*.apk)
           if [ "$(echo "$apk" | wc -l)" != "1" ]; then echo "::error::expected exactly one apk, got: $apk"; exit 1; fi
           cp "$apk" "OneBoxNeo-1.0.$build.apk"
           repo=${{ github.repository }}
